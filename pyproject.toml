@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swgdn"
+version = "0.1.0"
+description = "Causal pseudo-query sliding-window mixing for PyTorch"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.7"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+fla = ["fla-core[cuda]>=0.6,<0.7; sys_platform == 'linux'"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
