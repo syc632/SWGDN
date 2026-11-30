@@ -1,13 +1,82 @@
-"""Fused four-position softmax and mixing for 16 groups of four channels."""
+"""Single-branch Triton mixing with a specialized four-position kernel."""
 
 import torch
 import triton
 import triton.language as tl
 
-try:
-    from ._fla import normalize_and_rotate as fla_normalize_and_rotate
-except (ImportError, OSError):
-    fla_normalize_and_rotate = None
+from ._fla import mix_fla, normalize_and_rotate_queries
+
+
+@triton.jit
+def _score_forward(Keys, Queries, Scores, T, H, SHARED: tl.constexpr, BLOCK: tl.constexpr):
+    time = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    batch = tl.program_id(1).to(tl.int64)
+    head = tl.program_id(2)
+    query_head = 0 if SHARED else head
+    group, dim = tl.arange(0, 16), tl.arange(0, 64)
+    query_offset = (query_head * 16 + group[None, :]) * 256 + dim[:, None]
+    row = (batch * T + time) * H + head
+    for slot in tl.static_range(4):
+        delta = 3 - slot
+        key = tl.load(Keys + (row[:, None] - delta * H) * 64 + dim[None, :],
+                      (time[:, None] < T) & (time[:, None] >= delta), 0)
+        query = tl.load(Queries + query_offset + slot * 64)
+        score = tl.dot(key, query, input_precision="tf32x3") * 0.125
+        tl.store(Scores + row[:, None] * 64 + group[None, :] * 4 + slot, score, time[:, None] < T)
+
+
+@triton.jit
+def _score_backward(Keys, Queries, DScores, DKeys, DQueries, T, H,
+                    SHARED: tl.constexpr, NEED_KEYS: tl.constexpr, NEED_QUERIES: tl.constexpr,
+                    BLOCK: tl.constexpr):
+    time = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    batch = tl.program_id(1).to(tl.int64)
+    head = tl.program_id(2)
+    query_head = 0 if SHARED else head
+    group, dim = tl.arange(0, 16), tl.arange(0, 64)
+    query_offset = (query_head * 16 + group[:, None]) * 256 + dim[None, :]
+    row = (batch * T + time) * H + head
+    gradient = tl.full((BLOCK, 64), 0, tl.float32)
+    if NEED_QUERIES:
+        key = tl.load(Keys + row[:, None] * 64 + dim[None, :], time[:, None] < T, 0)
+    for slot in tl.static_range(4):
+        delta = 3 - slot
+        future = (row[:, None] + delta * H) * 64 + group[None, :] * 4 + slot
+        ds = tl.load(DScores + future, time[:, None] + delta < T, 0) * 0.125
+        if NEED_KEYS:
+            query = tl.load(Queries + query_offset + slot * 64)
+            gradient = tl.dot(ds, query, gradient, input_precision="tf32x3")
+        if NEED_QUERIES:
+            dquery = tl.dot(tl.trans(ds), key, input_precision="tf32x3")
+            tl.atomic_add(DQueries + query_offset + slot * 64, dquery, sem="relaxed")
+    if NEED_KEYS:
+        tl.store(DKeys + row[:, None] * 64 + dim[None, :], gradient, time[:, None] < T)
+
+
+class _WindowScores(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, keys, queries):
+        batch, length, heads, _ = keys.shape
+        scores = keys.new_empty((batch, length, heads, 16, 4))
+        grid = (triton.cdiv(length, 16), batch, heads)
+        _score_forward[grid](keys, queries, scores, length, heads, queries.shape[0] == 1, 16)
+        ctx.save_for_backward(keys, queries)
+        return scores
+
+    @staticmethod
+    def backward(ctx, grad_scores):
+        keys, queries = ctx.saved_tensors
+        batch, length, heads, _ = keys.shape
+        need_keys, need_queries = ctx.needs_input_grad
+        grad_keys = torch.empty_like(keys) if need_keys else None
+        grad_queries = torch.zeros_like(queries) if need_queries else None
+        grid = (triton.cdiv(length, 16), batch, heads)
+        with torch.cuda.device(keys.device):
+            _score_backward[grid](
+                keys, queries, grad_scores.contiguous(), grad_keys, grad_queries,
+                length, heads, queries.shape[0] == 1, need_keys, need_queries, 16,
+            )
+        return grad_keys, grad_queries
 
 
 @triton.jit
@@ -89,7 +158,7 @@ class _TritonMix(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if torch.is_grad_enabled():
-            raise RuntimeError('Triton supports first-order gradients only. Use backend="torch" for higher-order gradients.')
+            raise RuntimeError("Triton supports first-order gradients only.")
         values, probabilities = ctx.saved_tensors
         _, length, heads, _ = values.shape
         elements = values.numel()
@@ -110,5 +179,12 @@ class _TritonMix(torch.autograd.Function):
         return grad_logits, grad_values
 
 
-def mix_windows(logits, values):
-    return _TritonMix.apply(logits.contiguous(), values.contiguous())
+def mix_triton(normalized_keys, values, pseudo_query, window, eps):
+    d_k, d_v, groups = normalized_keys.shape[-1], values.shape[-1], pseudo_query.shape[-2]
+    if (d_k, d_v, groups, window) != (64, 64, 16, 4):
+        return mix_fla(normalized_keys, values, pseudo_query, min(window, normalized_keys.shape[1]), eps)
+
+    # Invalid older slots are masked inside the kernels when T < 4.
+    rotated_queries = normalize_and_rotate_queries(pseudo_query, 4, eps)
+    logits = _WindowScores.apply(normalized_keys.float().contiguous(), rotated_queries.contiguous())
+    return _TritonMix.apply(logits, values.contiguous())

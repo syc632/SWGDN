@@ -4,6 +4,7 @@ import sys
 import pytest
 import torch
 
+from examples.torch_reference import pseudo_query_mix_reference
 from swgdn import PseudoQueryMixer, pseudo_query_mix
 
 
@@ -67,7 +68,7 @@ def test_oracle_output_and_all_gradients(d_k, d_v, groups, window, shared):
     shapes = [(batch, length, heads, d_k), (batch, length, heads, d_v),
               (groups, d_k) if shared else (heads, groups, d_k)]
     inputs = [torch.randn(shape, generator=generator, dtype=torch.float64, requires_grad=True) for shape in shapes]
-    actual = pseudo_query_mix(*inputs, window, backend="torch", eps=eps)
+    actual = pseudo_query_mix_reference(*inputs, window, eps=eps)
     expected = _oracle(*inputs, window, eps)
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-11)
     upstream = torch.randn(expected.shape, generator=generator, dtype=expected.dtype)
@@ -93,7 +94,7 @@ def test_hand_calculated_channel_mapping(d_v):
         earlier_weights = [(high + 0.5) / 2, low]
     else:
         earlier_weights = [high, high, 0.5, 0.5, low]
-    result = pseudo_query_mix(keys, values, queries, 2, eps=0.5)
+    result = pseudo_query_mix_reference(keys, values, queries, 2, eps=0.5)
     torch.testing.assert_close(result[0, 0, 0], previous)
     torch.testing.assert_close(result[0, 1, 0], previous * torch.tensor(earlier_weights, dtype=dtype))
 
@@ -104,8 +105,8 @@ def test_shared_gradient_equals_sum_of_independent_head_gradients():
     values = torch.randn(2, 6, 3, 7, dtype=torch.float64)
     shared = torch.randn(4, 8, dtype=torch.float64, requires_grad=True)
     per_head = shared.detach().repeat(3, 1, 1).requires_grad_()
-    out_shared = pseudo_query_mix(keys, values, shared, 5)
-    out_per_head = pseudo_query_mix(keys, values, per_head, 5)
+    out_shared = pseudo_query_mix_reference(keys, values, shared, 5)
+    out_per_head = pseudo_query_mix_reference(keys, values, per_head, 5)
     torch.testing.assert_close(out_shared, out_per_head)
     upstream = torch.randn_like(out_shared)
     shared_grad, = torch.autograd.grad(out_shared, shared, upstream)
@@ -124,9 +125,8 @@ def test_module_initializes_once_and_accepts_reinitialization(heads):
     assert list(mixer.state_dict()) == ["pseudo_query"]
     torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
     keys, values = torch.randn(1, 4, 3, 80), torch.randn(1, 4, 3, 64)
-    assert mixer(keys, values).shape == values.shape
     torch.nn.init.zeros_(parameter)
-    output = mixer(keys, values)
+    output = pseudo_query_mix_reference(keys, values, parameter, 5)
     assert mixer.pseudo_query is parameter
     torch.testing.assert_close(output[:, -1], values.mean(dim=1))
     output.sum().backward()
@@ -138,16 +138,16 @@ def test_torch_causality_noncontiguous_mixed_dtypes_and_autocast():
     keys = torch.randn(2, 6, 4, 3).transpose(-2, -1)
     values = torch.randn(2, 6, 7, 3, dtype=torch.bfloat16).transpose(-2, -1)
     queries = torch.randn(3, 4, 5, dtype=torch.float64).transpose(-2, -1)
-    actual = pseudo_query_mix(keys, values, queries, 4)
+    actual = pseudo_query_mix_reference(keys, values, queries, 4)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        torch.testing.assert_close(pseudo_query_mix(keys, values, queries, 4), actual, rtol=0, atol=0)
+        torch.testing.assert_close(pseudo_query_mix_reference(keys, values, queries, 4), actual, rtol=0, atol=0)
     assert actual.dtype == values.dtype
-    expected = pseudo_query_mix(keys.contiguous(), values.contiguous(), queries.float().contiguous(), 4)
+    expected = pseudo_query_mix_reference(keys.contiguous(), values.contiguous(), queries.float().contiguous(), 4)
     torch.testing.assert_close(actual, expected)
     changed_keys, changed_values = keys.clone(), values.clone()
     changed_keys[:, 3:] += 10
     changed_values[:, 3:] -= 20
-    changed = pseudo_query_mix(changed_keys, changed_values, queries, 4)
+    changed = pseudo_query_mix_reference(changed_keys, changed_values, queries, 4)
     torch.testing.assert_close(actual[:, :3], changed[:, :3], rtol=0, atol=0)
     torch.testing.assert_close(actual[:, 0], values[:, 0], rtol=0, atol=0)
 
@@ -157,7 +157,7 @@ def test_empty_inputs_keep_gradients(batch, length):
     keys = torch.empty(batch, length, 2, 4, requires_grad=True)
     values = torch.empty(batch, length, 2, 5, requires_grad=True)
     queries = torch.full((3, 4), torch.nan, requires_grad=True)
-    output = pseudo_query_mix(keys, values, queries, 4)
+    output = pseudo_query_mix_reference(keys, values, queries, 4)
     assert output.shape == values.shape
     for gradient in torch.autograd.grad(output.sum(), (keys, values, queries)):
         torch.testing.assert_close(gradient, torch.zeros_like(gradient))
@@ -166,7 +166,7 @@ def test_empty_inputs_keep_gradients(batch, length):
 def test_torch_higher_order_gradients():
     shapes = [(1, 2, 1, 2), (1, 2, 1, 1), (2, 2)]
     inputs = [torch.randn(shape, dtype=torch.float64, requires_grad=True) for shape in shapes]
-    output = pseudo_query_mix(*inputs, 2, backend="torch")
+    output = pseudo_query_mix_reference(*inputs, 2)
     first = torch.autograd.grad(output.sum(), inputs, create_graph=True)
     second = torch.autograd.grad(sum(g.square().sum() for g in first), inputs)
     assert all(torch.isfinite(g).all() for g in second)
@@ -206,11 +206,20 @@ def test_invalid_dtype_and_module_dimensions():
         PseudoQueryMixer(4, 5, 2, 2, num_heads=1)(keys, values)
 
 
-def test_cpu_never_loads_triton(monkeypatch):
+@pytest.mark.parametrize("backend", ["auto", "triton"])
+def test_cpu_inputs_do_not_load_cuda_backends(monkeypatch, backend):
     monkeypatch.setitem(sys.modules, "swgdn._triton", None)
+    monkeypatch.setitem(sys.modules, "swgdn._fla", None)
     keys = torch.randn(1, 5, 2, 64)
     queries = torch.randn(16, 64)
-    torch.testing.assert_close(pseudo_query_mix(keys, keys, queries, 4),
-                               pseudo_query_mix(keys, keys, queries, 4, backend="torch"))
     with pytest.raises(ValueError, match="requires Linux or WSL with NVIDIA CUDA tensors"):
-        pseudo_query_mix(keys, keys, queries, 4, backend="triton")
+        pseudo_query_mix(keys, keys, queries, 4, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["torch", "fla", "flash_attn"])
+def test_rejects_unsupported_backends(backend):
+    keys = torch.zeros(1, 2, 2, 4)
+    with pytest.raises(ValueError, match="backend must"):
+        pseudo_query_mix(keys, keys, torch.zeros(1, 4), 4, backend=backend)
+    with pytest.raises(ValueError, match="backend must"):
+        PseudoQueryMixer(4, 4, 1, 4, backend=backend)

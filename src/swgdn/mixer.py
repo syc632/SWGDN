@@ -1,13 +1,11 @@
-"""Public API and PyTorch implementation of pseudo-query window mixing."""
+"""Public API for accelerated pseudo-query window mixing."""
 
 import math
 import sys
-from collections.abc import Callable
 from numbers import Integral, Real
 
 import torch
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -20,103 +18,47 @@ def _positive_integer(name: str, value: int) -> None:
 
 def _validate_options(window_size: int, backend: str, eps: float) -> None:
     _positive_integer("window_size", window_size)
-    if backend not in ("auto", "torch", "triton"):
-        raise ValueError('backend must be "auto", "torch", or "triton"')
+    if backend not in ("auto", "triton"):
+        raise ValueError('backend must be "triton" or its default alias "auto"')
     if isinstance(eps, bool) or not isinstance(eps, Real) or not math.isfinite(eps) or eps <= 0:
         raise ValueError("eps must be a positive finite number")
 
 
-def _validate_tensors(keys: Tensor, values: Tensor, pseudo_query: Tensor) -> None:
-    if not all(isinstance(tensor, Tensor) for tensor in (keys, values, pseudo_query)):
-        raise TypeError("keys, values, and pseudo_query must be PyTorch tensors")
-    if keys.ndim != 4 or values.ndim != 4 or keys.shape[:3] != values.shape[:3]:
-        raise ValueError("keys and values must have shapes [B,T,H,d_k] and [B,T,H,d_v] with matching B,T,H")
-    _, _, heads, d_k = keys.shape
+def _validate_tensors(normalized_keys: Tensor, values: Tensor, pseudo_query: Tensor) -> None:
+    if not all(isinstance(tensor, Tensor) for tensor in (normalized_keys, values, pseudo_query)):
+        raise TypeError("normalized_keys, values, and pseudo_query must be PyTorch tensors")
+    if normalized_keys.ndim != 4 or values.ndim != 4 or normalized_keys.shape[:3] != values.shape[:3]:
+        raise ValueError("normalized_keys and values must have shapes [B,T,H,d_k] and [B,T,H,d_v] with matching B,T,H")
+    _, _, heads, d_k = normalized_keys.shape
     if heads < 1 or d_k < 2 or d_k % 2 or values.shape[-1] < 1:
         raise ValueError("H and d_v must be positive and d_k must be a positive even integer")
     if (pseudo_query.ndim not in (2, 3) or pseudo_query.shape[-1] != d_k
             or pseudo_query.shape[-2] < 1 or (pseudo_query.ndim == 3 and pseudo_query.shape[0] != heads)):
         raise ValueError("pseudo_query must have shape [G,d_k] or [H,G,d_k] with positive G and matching H,d_k")
-    if keys.device != values.device or keys.device != pseudo_query.device:
-        raise ValueError("keys, values, and pseudo_query must be on the same device")
-    if any(tensor.dtype not in _DTYPES for tensor in (keys, values, pseudo_query)):
-        raise TypeError("keys, values, and pseudo_query must have FP16, BF16, FP32, or FP64 dtype")
+    if normalized_keys.device != values.device or normalized_keys.device != pseudo_query.device:
+        raise ValueError("normalized_keys, values, and pseudo_query must be on the same device")
+    if any(tensor.dtype not in _DTYPES for tensor in (normalized_keys, values, pseudo_query)):
+        raise TypeError("normalized_keys, values, and pseudo_query must have FP16, BF16, FP32, or FP64 dtype")
 
 
-def _window_view(tensor: Tensor, window: int) -> Tensor:
-    # Window slots run from the oldest position to the current position.
-    return F.pad(tensor, (0, 0, 0, 0, window - 1, 0)).unfold(1, window, 1)
+def _activation_dtype(*inputs: Tensor, flash: bool = False) -> torch.dtype:
+    dtype = inputs[0].dtype
+    for tensor in inputs[1:]:
+        dtype = torch.promote_types(dtype, tensor.dtype)
+    if dtype in (torch.float32, torch.float64):
+        return torch.bfloat16 if flash else torch.float32
+    return dtype
 
 
-def _window_logits(
-    keys: Tensor,
-    pseudo_query: Tensor,
-    window: int,
-    eps: float,
-    normalize_and_rotate: Callable[[Tensor, Tensor, Tensor, Tensor, float], tuple[Tensor, Tensor]] | None,
-) -> Tensor:
-    _, length, _, d_k = keys.shape
-    dtype = torch.float64 if keys.dtype == torch.float64 else torch.float32
-    keys, queries = keys.to(dtype), pseudo_query.to(dtype)
-    if queries.ndim == 2:
-        queries = queries.unsqueeze(0)
-
-    delta = torch.arange(window - 1, -1, -1, device=keys.device)
-    frequency = 10000.0 ** (-torch.arange(0, d_k, 2, device=keys.device, dtype=dtype) / d_k)
-    angles = delta[:, None] * frequency
-    cos, sin = angles.cos(), angles.sin()
-    if normalize_and_rotate is None:
-        keys = F.rms_norm(keys, (d_k,), eps=eps)
-        queries = F.rms_norm(queries, (d_k,), eps=eps)
-        left, right = queries.unsqueeze(-2).chunk(2, dim=-1)
-        rotated = torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
-    else:
-        keys, rotated = normalize_and_rotate(keys, queries, cos, sin, eps)
-
-    logits = torch.einsum("bthdw,hgwd->bthgw", _window_view(keys, window), rotated) / math.sqrt(d_k)
-    invalid = torch.arange(length, device=keys.device)[:, None] < delta
-    return logits.masked_fill(invalid[None, :, None, None, :], -torch.inf)
-
-
-def _mix_torch(logits: Tensor, values: Tensor) -> Tensor:
-    groups, window = logits.shape[-2:]
-    d_v = values.shape[-1]
-    weights = logits.softmax(dim=-1)
-    payload = _window_view(values, window)
-
-    if d_v % groups == 0:
-        payload = payload.unflatten(-2, (groups, d_v // groups))
-        return torch.einsum("bthgw,bthgcw->bthgc", weights.to(values.dtype), payload).flatten(-2)
-
-    if groups < d_v:
-        channels = torch.arange(d_v, device=values.device)
-        weights = weights.index_select(-2, channels * groups // d_v)
-    else:
-        destinations = torch.arange(groups, device=values.device) * d_v // groups
-        sums = weights.new_zeros((*weights.shape[:-2], d_v, window)).index_add(-2, destinations, weights)
-        # Channel c receives the integer query IDs in [ceil(c*G/d_v), ceil((c+1)*G/d_v)).
-        bounds = (torch.arange(d_v + 1, device=values.device) * groups + d_v - 1) // d_v
-        weights = sums / bounds.diff()[:, None]
-    return torch.einsum("bthcw,bthcw->bthc", weights.to(values.dtype), payload)
-
-
-def _triton_unsupported(keys: Tensor, values: Tensor, pseudo_query: Tensor, window_size: int) -> str | None:
+def _require_cuda(keys: Tensor) -> None:
     if keys.device.type != "cuda" or torch.version.cuda is None or sys.platform != "linux":
-        return "requires Linux or WSL with NVIDIA CUDA tensors"
-    if (keys.shape[-1], values.shape[-1], pseudo_query.shape[-2], window_size) != (64, 64, 16, 4):
-        return "requires d_k=d_v=64, group_size=16, and window_size=4"
-    if keys.shape[0] == 0 or keys.shape[1] < 4:
-        return "requires a nonempty batch and at least 4 tokens"
-    if (keys.dtype not in (torch.float32, torch.bfloat16) or values.dtype != keys.dtype
-            or pseudo_query.dtype not in (torch.float32, keys.dtype)):
-        return "requires matching FP32/BF16 keys and values, and FP32 or matching pseudo_query"
+        raise ValueError("SWGDN requires Linux or WSL with NVIDIA CUDA tensors")
     if torch.cuda.get_device_capability(keys.device)[0] < 8:
-        return "requires NVIDIA compute capability 8.0 or newer"
-    return None
+        raise ValueError("SWGDN requires NVIDIA compute capability 8.0 or newer")
 
 
 def pseudo_query_mix(
-    keys: Tensor,
+    normalized_keys: Tensor,
     values: Tensor,
     pseudo_query: Tensor,
     window_size: int,
@@ -124,49 +66,117 @@ def pseudo_query_mix(
     backend: str = "auto",
     eps: float = 1e-5,
 ) -> Tensor:
-    """Mix causal windows of ``values`` using scores from ``keys`` and learned queries.
+    """Mix causal windows of ``values`` using pre-normalized keys and learned queries.
 
-    ``keys`` is [B,T,H,d_k] with positive even d_k, and ``values`` is
+    ``normalized_keys`` is [B,T,H,d_k] with positive even d_k, and ``values`` is
     [B,T,H,d_v] with positive d_v. ``pseudo_query`` is either [G,d_k]
     shared across heads or [H,G,d_k] for independent heads. G is the
     number of pseudo-queries per head (``group_size`` on the module).
     Output has the shape, dtype, and device of ``values``.
 
-    Scores use RMS normalization (``eps``), relative full-width RoPE,
+    Apply RMS normalization to the keys before calling. ``eps`` controls
+    pseudo-query normalization. Scores use relative full-width RoPE
     and 1/sqrt(d_k) scaling. Softmax spans the valid positions of each
     causal window. For G <= d_v, channel c uses query floor(c*G/d_v).
     For G > d_v, channels average the softmax weights of queries assigned
     by floor(g*d_v/G). The output is the weighted sum before activation.
 
-    ``backend`` selects automatic dispatch, the PyTorch reference, or
-    the optional Triton specialization. The Triton path reuses FLA's RMSNorm
-    and RoPE when FLA is available. The PyTorch path supports higher-order
-    derivatives, and the Triton path supports first-order gradients.
+    ``backend="auto"`` selects FlashAttention 2 for G1 and Triton for G>1.
+    ``backend="triton"`` explicitly selects Triton. FlashAttention 2 runs
+    FP32/FP64 payloads in BF16. Triton runs FP64 payloads in FP32. The output
+    retains the original values dtype. Supports first-order gradients.
     """
     _validate_options(window_size, backend, eps)
-    _validate_tensors(keys, values, pseudo_query)
-    triton_mix = fla_normalize_and_rotate = None
-    if backend != "torch":
-        unsupported = _triton_unsupported(keys, values, pseudo_query, window_size)
-        if unsupported is None:
-            try:
-                from ._triton import fla_normalize_and_rotate, mix_windows as triton_mix
-            except (ImportError, OSError) as error:
-                if backend == "triton":
-                    raise RuntimeError("Triton backend requires an importable Triton installation") from error
-        elif backend == "triton":
-            raise ValueError(f"Triton backend {unsupported}")
+    _validate_tensors(normalized_keys, values, pseudo_query)
+    if normalized_keys.shape[-1] > 256:
+        raise ValueError("single-branch mixing requires d_k<=256")
+    _require_cuda(normalized_keys)
 
-    if keys.shape[0] == 0 or keys.shape[1] == 0:
-        return values + keys.sum(dtype=values.dtype) + pseudo_query[..., :0].sum(dtype=values.dtype)
+    if normalized_keys.shape[0] == 0 or normalized_keys.shape[1] == 0:
+        return values + normalized_keys.sum(dtype=values.dtype) + pseudo_query[..., :0].sum(dtype=values.dtype)
 
-    with torch.autocast(device_type=keys.device.type, enabled=False):
-        logits = _window_logits(
-            keys, pseudo_query, min(int(window_size), keys.shape[1]), float(eps), fla_normalize_and_rotate
+    use_flash = backend == "auto" and pseudo_query.shape[-2] == 1
+    try:
+        if use_flash:
+            from ._flash import mix_flash as mix
+        else:
+            from ._triton import mix_triton as mix
+    except (ImportError, OSError) as error:
+        dependencies = "FlashAttention 2 (flash-attn) and fla-core" if use_flash else "Triton and fla-core"
+        raise RuntimeError(f"single-branch mixing requires importable {dependencies} installations") from error
+
+    with torch.cuda.device(normalized_keys.device), torch.autocast(device_type="cuda", enabled=False):
+        dtype = _activation_dtype(values, flash=use_flash)
+        mixed = mix(normalized_keys, values.to(dtype), pseudo_query, int(window_size), float(eps))
+        return mixed.to(values.dtype)
+
+
+def pseudo_query_mix_qkv(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    pseudo_query: Tensor,
+    window_size: int,
+    *,
+    normalized_keys: Tensor,
+    eps: float = 1e-5,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Mix Q, K, and V with pre-normalized keys and apply SiLU.
+
+    Q, K, V, and normalized_keys have the same nonempty [B,T,H,D] shape.
+    Pass the original K as ``k`` for mixing and its RMS-normalized tensor
+    as ``normalized_keys`` for scoring. ``eps`` controls pseudo-query normalization.
+    The pseudo-query banks have shape [3,H,G,D] or [3,G,D] when shared across
+    heads. The first axis orders the banks by Q, K, V. D must be even, a
+    multiple of G, and at most 128. The supported group counts are 1 and 16,
+    and the window has at most 16 positions. G1 uses FlashAttention 2 with
+    shared rotated keys. G16 uses fused Triton. Activations are promoted to
+    a common dtype, with FP32/FP64 run in BF16 on FlashAttention 2 and FP64 in
+    FP32 on Triton. Each output matches its input's shape, dtype, and device.
+    Supports first-order gradients.
+    """
+    _validate_options(window_size, "triton", eps)
+    if window_size > 16:
+        raise ValueError("fused Q/K/V requires window_size<=16")
+    inputs = (q, k, v, normalized_keys, pseudo_query)
+    if not all(isinstance(tensor, Tensor) for tensor in inputs):
+        raise TypeError("q, k, v, normalized_keys, and pseudo_query must be PyTorch tensors")
+    if k.ndim != 4 or any(size == 0 for size in k.shape) or q.shape != k.shape or v.shape != k.shape:
+        raise ValueError("q, k, and v must have matching nonempty [B,T,H,D] shapes")
+    if normalized_keys.shape != k.shape:
+        raise ValueError("normalized_keys must have the same shape as k")
+
+    _, _, heads, dim = k.shape
+    if (pseudo_query.ndim not in (3, 4) or pseudo_query.shape[0] != 3
+            or pseudo_query.shape[-1] != dim or (pseudo_query.ndim == 4 and pseudo_query.shape[1] != heads)):
+        raise ValueError("pseudo_query must have shape [3,G,D] or [3,H,G,D] with matching H,D")
+    groups = pseudo_query.shape[-2]
+    if groups not in (1, 16) or dim > 128 or dim % 2 or dim % groups:
+        raise ValueError("fused Q/K/V requires G in {1, 16} and even D<=128 divisible by G")
+    if any(tensor.device != k.device for tensor in inputs):
+        raise ValueError("q, k, v, normalized_keys, and pseudo_query must be on the same device")
+    if any(tensor.dtype not in _DTYPES for tensor in inputs):
+        raise TypeError("q, k, v, normalized_keys, and pseudo_query must have FP16, BF16, FP32, or FP64 dtype")
+    _require_cuda(k)
+
+    use_flash = groups == 1
+    try:
+        if use_flash:
+            from ._flash import mix_qkv_flash as mix_qkv
+        else:
+            from ._fused_qkv import mix_qkv
+    except (ImportError, OSError) as error:
+        dependencies = "FlashAttention 2 (flash-attn) and fla-core" if use_flash else "Triton and fla-core"
+        raise RuntimeError(f"Q/K/V mixing requires importable {dependencies} installations") from error
+
+    if pseudo_query.ndim == 3:
+        pseudo_query = pseudo_query.unsqueeze(1).expand(-1, heads, -1, -1)
+    with torch.cuda.device(k.device), torch.autocast(device_type="cuda", enabled=False):
+        dtype = _activation_dtype(q, k, v, flash=use_flash)
+        mixed_q, mixed_k, mixed_v = mix_qkv(
+            q.to(dtype), k.to(dtype), v.to(dtype), normalized_keys, pseudo_query, int(window_size), float(eps)
         )
-        if triton_mix is not None:
-            return triton_mix(logits, values)
-        return _mix_torch(logits, values)
+        return mixed_q.to(q.dtype), mixed_k.to(k.dtype), mixed_v.to(v.dtype)
 
 
 class PseudoQueryMixer(nn.Module):
@@ -178,7 +188,7 @@ class PseudoQueryMixer(nn.Module):
     in place after construction. ``d_k``, ``d_v``, ``group_size``, and
     ``window_size`` are independent, with ``d_k`` positive and even.
 
-    Forward maps [B,T,H,d_k] keys and [B,T,H,d_v] values to mixed values
+    Forward maps [B,T,H,d_k] pre-normalized keys and [B,T,H,d_v] values to mixed values
     of shape [B,T,H,d_v]. See :func:`pseudo_query_mix` for the mapping.
     """
 
@@ -214,7 +224,9 @@ class PseudoQueryMixer(nn.Module):
         self.pseudo_query = nn.Parameter(torch.empty(shape))
         nn.init.normal_(self.pseudo_query, mean=0.0, std=d_k ** -0.5)
 
-    def forward(self, keys: Tensor, values: Tensor) -> Tensor:
+    def forward(self, normalized_keys: Tensor, values: Tensor) -> Tensor:
         if isinstance(values, Tensor) and values.ndim == 4 and values.shape[-1] != self.d_v:
             raise ValueError(f"values must have d_v={self.d_v}")
-        return pseudo_query_mix(keys, values, self.pseudo_query, self.window_size, backend=self.backend, eps=self.eps)
+        return pseudo_query_mix(
+            normalized_keys, values, self.pseudo_query, self.window_size, backend=self.backend, eps=self.eps
+        )

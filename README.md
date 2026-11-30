@@ -1,49 +1,61 @@
 # SWGDN
 
-A PyTorch operator for causal sliding-window mixing with learned pseudo-queries.
+A CUDA operator for causal sliding-window mixing with learned pseudo-queries and a PyTorch API.
 
 ## Install
 
-Requires Python 3.10+ and [PyTorch 2.7+](https://pytorch.org/get-started/locally/). Run from the repository root.
+Requires Python 3.10+, [PyTorch 2.7+ with CUDA](https://pytorch.org/get-started/locally/), and an NVIDIA GPU with compute capability 8.0+ on Linux or WSL. Run from the repository root.
 
 ```sh
-python -m pip install .
+python -m pip install ".[fla]"
 ```
+
+For G1, also install a [FlashAttention 2](https://github.com/Dao-AILab/flash-attention#installation-and-features) build compatible with your PyTorch and CUDA versions.
 
 ## Use
 
 ```python
 import torch
+from torch.nn.functional import rms_norm
 from swgdn import PseudoQueryMixer, pseudo_query_mix
 
-keys = torch.randn(2, 16, 12, 80)    # [B, T, H, d_k]
-values = torch.randn(2, 16, 12, 64)  # [B, T, H, d_v]
+keys = torch.randn(2, 16, 12, 64, device="cuda", dtype=torch.bfloat16)
+values = torch.randn_like(keys)
+normalized_keys = rms_norm(keys.float(), (keys.shape[-1],), eps=1e-5)
 
 # Let the module create one query bank per head.
-mixer = PseudoQueryMixer(d_k=80, d_v=64, group_size=7, window_size=5, num_heads=12)
-out = mixer(keys, values)
+mixer = PseudoQueryMixer(d_k=64, d_v=64, group_size=16, window_size=4, num_heads=12).cuda()
+out = mixer(normalized_keys, values)
 
 # Or pass in your own parameter, shared across heads here.
-queries = torch.nn.Parameter(torch.randn(7, 80) * 80**-0.5)
-out = pseudo_query_mix(keys, values, queries, window_size=5)
+queries = torch.nn.Parameter(torch.randn(16, 64, device="cuda") * 64**-0.5)
+out = pseudo_query_mix(normalized_keys, values, queries, window_size=4)
 ```
 
 `group_size` is the number of pseudo-queries per head (`G`). Omit `num_heads` to share the module's parameter across heads. External queries may have shape `[G,d_k]` or `[H,G,d_k]`. Choose an even `d_k`. The output has the shape and dtype of `values`.
 
+Both APIs require RMS-normalized keys. Compute them once per forward pass and reuse the tensor across branches. During training, keep the normalization in the autograd graph so gradients from all branches reach the original keys. The mixers apply `eps` to pseudo-query normalization.
+
 ### Mix Q, K, and V
 
-Use the same original `k` to score three independent pseudo-query banks, then apply SiLU to each result. [Runnable example](examples/swgdn_qkv.py)
+Use `pseudo_query_mix_qkv` to mix Q, K, and V and apply SiLU. Pass Q, K, V, and `normalized_keys` with matching `[B,T,H,D]` shapes. The mixer uses the original K as the K branch's payload and `normalized_keys` to score all three branches. Stack the three pseudo-query banks in Q, K, V order. [Runnable example](examples/swgdn_qkv.py)
 
 ```python
-from torch.nn.functional import silu
+from swgdn import pseudo_query_mix_qkv
 
-q_mixed = silu(pseudo_query_mix(k, q, p_q, window_size=4))
-k_mixed = silu(pseudo_query_mix(k, k, p_k, window_size=4))
-v_mixed = silu(pseudo_query_mix(k, v, p_v, window_size=4))
+banks = torch.stack((p_q, p_k, p_v))  # [3,H,G,D] or [3,G,D] for shared heads
+normalized_keys = rms_norm(k.float(), (k.shape[-1],), eps=1e-5)
+q_mixed, k_mixed, v_mixed = pseudo_query_mix_qkv(q, k, v, banks, window_size=4, normalized_keys=normalized_keys)
 ```
 
-### Optional CUDA backend
+This entry point supports G1 and G16, even `D<=128` divisible by `G`, and `window_size<=16`. G1 shares rotated K across three FlashAttention 2 calls. G16 applies relative RoPE and SiLU within the fused Triton kernel. Q/K/V are promoted to a common activation dtype before kernel adaptation, and each result is cast back to its branch's input dtype. For different payload dimensions, call `pseudo_query_mix` separately and apply SiLU to each output.
 
-`backend="auto"` selects a supported backend. Pass `backend="torch"` for PyTorch or `backend="triton"` to require the CUDA specialization. Triton supports Linux and WSL with NVIDIA compute capability 8.0+, `d_k=d_v=64`, `G=16`, `window_size=4`, `T>=4`, and matching FP32 or BF16 keys and values. Pseudo-queries may be FP32 or match the keys.
+### Backend selection
 
-To use FLA's RMSNorm and RoPE on this path, run `python -m pip install ".[fla]"`.
+The default selects FlashAttention 2 for G1 and Triton for G>1. For single-branch Triton mixing, the specialized kernel handles `d_k=d_v=64`, `G=16`, and `window_size=4`. The general path reuses FLA's Triton attention kernel and supports even `d_k<=256` with independent `d_v`, group count, and window size. The single-branch API also accepts `backend="triton"` as an explicit override.
+
+The public APIs accept FP16, BF16, FP32, and FP64 tensors. FlashAttention 2 runs FP32 and FP64 activations in BF16. Triton runs FP64 activations in FP32. The single-branch result retains the original `values` dtype. Normalized keys and pseudo-queries may stay in FP32, and conversions preserve first-order gradients.
+
+### Teaching reference
+
+Run `python examples/torch_reference.py` on CPU to see how the causal scores, softmax, and channel mapping work. This example lives outside the installed package.
