@@ -1,59 +1,90 @@
-"""A small, differentiable PyTorch reference for causal pseudo-query mixing."""
+"""Teaching reference for SWGDN's causal mixing and channel mapping."""
 
 import math
 
 import torch
-from torch.nn.functional import rms_norm
+from torch import Tensor
+from torch.nn import functional as F
 
 
-def _window_weights(keys, queries, channels):
-    """Score one window of normalized keys [B,W,H,D], oldest first."""
-    width, dim = keys.shape[1], keys.shape[-1]
-    groups = queries.shape[-2]
-    # R(t)q dotted with R(s)k equals R(t-s)q dotted with k.
-    lag = torch.arange(width - 1, -1, -1, device=keys.device)
-    frequency = 10000.0 ** (-torch.arange(0, dim, 2, device=keys.device, dtype=keys.dtype) / dim)
-    angle = (lag[:, None] * frequency)[:, None, None, :]
-    first, second = queries.chunk(2, dim=-1)
-    cos, sin = angle.cos(), angle.sin()
-    rotated = torch.cat((first * cos - second * sin, first * sin + second * cos), dim=-1)
-    scores = torch.einsum("bwhd,whgd->bhgw", keys, rotated) / math.sqrt(dim)
-    probabilities = scores.softmax(dim=-1)
+def _window_view(tensor: Tensor, window: int) -> Tensor:
+    # Window slots run from the oldest position to the current position.
+    return F.pad(tensor, (0, 0, 0, 0, window - 1, 0)).unfold(1, window, 1)
 
-    if groups <= channels:
-        group_for_channel = torch.arange(channels, device=keys.device) * groups // channels
-        weights = probabilities.index_select(-2, group_for_channel)
+
+def _rope_cos_sin(positions: Tensor, d_k: int, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    frequency = 10000.0 ** (-torch.arange(0, d_k, 2, device=positions.device, dtype=dtype) / d_k)
+    angles = positions[:, None] * frequency
+    return angles.cos(), angles.sin()
+
+
+def _apply_rope(tensor: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    left, right = tensor.chunk(2, dim=-1)
+    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
+
+
+def _window_logits(
+    keys: Tensor,
+    pseudo_query: Tensor,
+    window: int,
+    eps: float,
+) -> Tensor:
+    _, length, _, d_k = keys.shape
+    dtype = torch.float64 if keys.dtype == torch.float64 else torch.float32
+    keys, queries = keys.to(dtype), pseudo_query.to(dtype)
+    if queries.ndim == 2:
+        queries = queries.unsqueeze(0)
+
+    delta = torch.arange(window - 1, -1, -1, device=keys.device)
+    cos, sin = _rope_cos_sin(delta, d_k, dtype)
+    keys = F.rms_norm(keys, (d_k,), eps=eps)
+    queries = F.rms_norm(queries, (d_k,), eps=eps)
+    rotated = _apply_rope(queries.unsqueeze(-2), cos, sin)
+
+    logits = torch.einsum("bthdw,hgwd->bthgw", _window_view(keys, window), rotated) / math.sqrt(d_k)
+    invalid = torch.arange(length, device=keys.device)[:, None] < delta
+    return logits.masked_fill(invalid[None, :, None, None, :], -torch.inf)
+
+
+def _mix_torch(logits: Tensor, values: Tensor) -> Tensor:
+    groups, window = logits.shape[-2:]
+    d_v = values.shape[-1]
+    weights = logits.softmax(dim=-1)
+    payload = _window_view(values, window)
+
+    if d_v % groups == 0:
+        payload = payload.unflatten(-2, (groups, d_v // groups))
+        return torch.einsum("bthgw,bthgcw->bthgc", weights.to(values.dtype), payload).flatten(-2)
+
+    if groups < d_v:
+        channels = torch.arange(d_v, device=values.device)
+        weights = weights.index_select(-2, channels * groups // d_v)
     else:
-        # Groups mapped to the same channel contribute equally after softmax.
-        channel_for_group = torch.arange(groups, device=keys.device) * channels // groups
-        weights = torch.stack([
-            probabilities[..., channel_for_group == c, :].mean(dim=-2)
-            for c in range(channels)
-        ], dim=-2)
-    return scores, probabilities, weights
+        destinations = torch.arange(groups, device=values.device) * d_v // groups
+        sums = weights.new_zeros((*weights.shape[:-2], d_v, window)).index_add(-2, destinations, weights)
+        # Channel c receives the integer query IDs in [ceil(c*G/d_v), ceil((c+1)*G/d_v)).
+        bounds = (torch.arange(d_v + 1, device=values.device) * groups + d_v - 1) // d_v
+        weights = sums / bounds.diff()[:, None]
+    return torch.einsum("bthcw,bthcw->bthc", weights.to(values.dtype), payload)
 
 
-def pseudo_query_mix_reference(keys, values, pseudo_query, window_size, *, eps=1e-5):
-    """Mix raw keys [B,T,H,D] and values [B,T,H,C] using [G,D] or [H,G,D] queries."""
+def pseudo_query_mix_reference(
+    keys: Tensor,
+    values: Tensor,
+    pseudo_query: Tensor,
+    window_size: int,
+    *,
+    eps: float = 1e-5,
+) -> Tensor:
+    """Explain the operator with PyTorch window views, logits, and softmax."""
     if window_size < 1:
         raise ValueError("window_size must be positive")
     if keys.shape[0] == 0 or keys.shape[1] == 0:
-        # Empty slices keep zero gradients even for a query bank containing NaNs.
         return values + keys[..., :0].sum(dtype=values.dtype) + pseudo_query[..., :0].sum(dtype=values.dtype)
 
     with torch.autocast(device_type=keys.device.type, enabled=False):
-        dtype = torch.float64 if keys.dtype == torch.float64 else torch.float32
-        dim = keys.shape[-1]
-        keys = rms_norm(keys.to(dtype), (dim,), eps=eps)
-        queries = rms_norm(pseudo_query.to(dtype), (dim,), eps=eps)
-        outputs = []
-        for t in range(keys.shape[1]):
-            history = slice(max(0, t - window_size + 1), t + 1)
-            _, _, weights = _window_weights(keys[:, history], queries, values.shape[-1])
-            payload = values[:, history].permute(0, 2, 3, 1)
-            mixed = torch.einsum("bhcw,bhcw->bhc", weights.to(values.dtype), payload)
-            outputs.append(mixed)
-        return torch.stack(outputs, dim=1)
+        window = min(window_size, keys.shape[1])
+        return _mix_torch(_window_logits(keys, pseudo_query, window, eps), values)
 
 
 if __name__ == "__main__":
@@ -62,13 +93,9 @@ if __name__ == "__main__":
     queries = torch.eye(2)
     eps = 1e-5
     window_size = 2
-    scores, probabilities, _ = _window_weights(
-        rms_norm(keys[:, -window_size:], (2,), eps=eps),
-        rms_norm(queries, (2,), eps=eps),
-        channels=3,
-    )
+    scores = _window_logits(keys, queries, window_size, eps)[0, -1, 0]
     print("At t=2 the causal window contains positions 1 and 2.")
-    print("Scores (query x position):", scores[0, 0])
-    print("Softmax over positions:", probabilities[0, 0])
+    print("Scores (query x position):", scores)
+    print("Softmax over positions:", scores.softmax(dim=-1))
     print("Channels 0, 1, 2 use queries 0, 0, 1.")
     print("Mixed values at each time:", pseudo_query_mix_reference(keys, values, queries, window_size)[0, :, 0])
