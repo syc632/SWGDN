@@ -203,7 +203,7 @@ def test_single_branch_adapts_mixed_dtypes(cuda_triton, groups):
         _assert_close(grad, reference, torch.float16)
 
 
-@pytest.mark.parametrize("d_k,d_v,window", [(128, 64, 7), (64, 80, 1), (64, 257, 4)])
+@pytest.mark.parametrize("d_k,d_v,window", [(6, 6, 4), (128, 64, 7), (64, 80, 1), (64, 257, 4)])
 def test_flash_single_branch_restores_dtype_and_payload_width(cuda_triton, monkeypatch, d_k, d_v, window):
     pytest.importorskip("flash_attn")
     from swgdn import _flash
@@ -234,3 +234,42 @@ def test_flash_single_branch_restores_dtype_and_payload_width(cuda_triton, monke
     for grad, reference in zip(actual_grads[:2], expected_grads[:2]):
         torch.testing.assert_close(grad, reference, atol=0.02, rtol=0.03)
     assert (actual_grads[2] - expected_grads[2]).norm() <= 0.02 * expected_grads[2].norm() + 1e-5
+
+
+@pytest.mark.parametrize("d_v,layout", [
+    (64, "channel_slice"),
+    (64, "offset_only"),
+    (64, "row_stride_only"),
+    (64, "nonunit_last_stride"),
+    (257, "channel_slice"),
+    (264, "channel_slice"),
+    (512, "channel_slice"),
+])
+def test_flash_single_branch_accepts_unaligned_upstream(cuda_triton, d_v, layout):
+    pytest.importorskip("flash_attn")
+    torch.manual_seed(516)
+    keys = torch.randn(2, 13, 2, 64, device="cuda", requires_grad=True)
+    values = torch.randn(2, 13, 2, d_v, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    queries = torch.randn(1, 64, device="cuda", requires_grad=True)
+    inputs = keys, values, queries
+    output = pseudo_query_mix(_normalize_keys(keys), values, queries, 4)
+
+    if layout == "offset_only":
+        upstream = torch.randn(output.numel() + 1, device="cuda", dtype=values.dtype)[1:].view_as(output)
+        assert upstream.is_contiguous() and upstream.storage_offset() == 1
+    elif layout == "nonunit_last_stride":
+        upstream = torch.randn(2, 13, 2, 2 * d_v, device="cuda", dtype=values.dtype)[..., ::2]
+    else:
+        padded = torch.randn(2, 13, 2, d_v + 1, device="cuda", dtype=values.dtype)
+        upstream = padded[..., 1:] if layout == "channel_slice" else padded[..., :-1]
+    if d_v % 8:
+        aligned = torch.nn.functional.pad(upstream, (0, 8 - d_v % 8))[..., :d_v]
+    else:
+        aligned = upstream.clone(memory_format=torch.contiguous_format)
+    assert aligned.storage_offset() == 0 and aligned.stride(-1) == 1
+    assert all(stride % 8 == 0 for stride in aligned.stride()[:-1])
+
+    aligned_grads = torch.autograd.grad(output, inputs, aligned, retain_graph=True)
+    actual_grads = torch.autograd.grad(output, inputs, upstream)
+    for name, grad, reference in zip(("keys", "values", "pseudo_query"), actual_grads, aligned_grads):
+        torch.testing.assert_close(grad, reference, atol=0, rtol=0, msg=lambda msg: f"{name}: {msg}")
