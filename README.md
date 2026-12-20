@@ -1,6 +1,12 @@
 # SWGDN
 
-A CUDA operator for causal sliding-window mixing with learned pseudo-queries and a PyTorch API.
+This repository implements the local mixer from **SWGDN: Improving Gated Delta Networks with Sliding-Window Attention**. It includes CUDA backends with a PyTorch API, a CPU reference, examples, and tests. Full model training scripts and checkpoints are outside the scope of this package.
+
+## Known limits
+
+- The fused G16 kernel uses 32-bit offsets. Avoid shapes where the combined output (`3 * B * T * H * D` elements) or any intermediate buffer reaches `2**31` elements. Larger offsets can overflow. The kernel does not check these limits.
+- Keep `B * H <= 65535` for fused G16 and `B * H * G <= 65535` for the general FLA path. Wide keys or values can exceed the GPU's shared memory per block.
+- For a single valid source (`T=1` or `window_size=1`), the general FLA path can produce nonzero score gradients. In this case the single-branch mixture is exactly the input values, so use them directly.
 
 ## Install
 
@@ -59,3 +65,7 @@ The public APIs accept FP16, BF16, FP32, and FP64 tensors. FlashAttention 2 runs
 ### Teaching reference
 
 Run `python examples/torch_reference.py` on CPU to see how the causal scores, softmax, and channel mapping work. This example lives outside the installed package.
+
+## License
+
+[MIT](LICENSE)
