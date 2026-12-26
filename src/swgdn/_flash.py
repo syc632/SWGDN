@@ -1,4 +1,4 @@
-"""当使用G1变体的时候,可以直接调用已有FlashAttention"""
+"""G1 mixing through FlashAttention 2, reusing its sliding-window attention."""
 
 import torch
 from flash_attn import flash_attn_func

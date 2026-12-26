@@ -6,9 +6,42 @@ from numbers import Integral, Real
 
 import torch
 from torch import Tensor, nn
+from torch.nn.functional import silu
 
 
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_CAPABILITIES: dict[int, tuple[int, int]] = {}
+
+
+def _device_capability(device: torch.device) -> tuple[int, int]:
+    """Cache compute capability per device index; queries are hot-path overhead."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    capability = _CAPABILITIES.get(index)
+    if capability is None:
+        capability = torch.cuda.get_device_capability(index)
+        _CAPABILITIES[index] = capability
+    return capability
+
+
+def _wide_index_required(b: int, t: int, h: int, d: int, g: int, w: int) -> bool:
+    """Whether any fused-QKV buffer offset can reach the signed int32 limit.
+
+    Covers the merged [B,3,T,H,D] output/gradient family, the score, weight,
+    and ds buffers, the chunked parameter reduction, rotations, and the query
+    bank. Time is padded to the largest backward tile and extended by the
+    window so masked lookahead lanes cannot overflow either.
+    """
+    padded = ((t + 63) // 64) * 64 + w
+    parts = b * ((t + 63) // 64)
+    largest = max(
+        3 * b * padded * h * d,
+        3 * b * padded * h * g * w,
+        b * h * padded * 3 * w * g,
+        h * parts * 3 * w * g * d,
+        h * 3 * w * g * d,
+        3 * h * g * d,
+    )
+    return largest > 2**31 - 1
 
 
 def _positive_integer(name: str, value: int) -> None:
@@ -16,12 +49,16 @@ def _positive_integer(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
-def _validate_options(window_size: int, backend: str, eps: float) -> None:
+def _validate_window_eps(window_size: int, eps: float) -> None:
     _positive_integer("window_size", window_size)
-    if backend not in ("auto", "triton"):
-        raise ValueError('backend must be "triton" or its default alias "auto"')
     if isinstance(eps, bool) or not isinstance(eps, Real) or not math.isfinite(eps) or eps <= 0:
         raise ValueError("eps must be a positive finite number")
+
+
+def _validate_options(window_size: int, backend: str, eps: float) -> None:
+    _validate_window_eps(window_size, eps)
+    if backend not in ("auto", "triton"):
+        raise ValueError('backend must be "auto" (default) or "triton"')
 
 
 def _validate_tensors(normalized_keys: Tensor, values: Tensor, pseudo_query: Tensor) -> None:
@@ -53,7 +90,7 @@ def _activation_dtype(*inputs: Tensor, flash: bool = False) -> torch.dtype:
 def _require_cuda(keys: Tensor) -> None:
     if keys.device.type != "cuda" or torch.version.cuda is None or sys.platform != "linux":
         raise ValueError("SWGDN requires Linux or WSL with NVIDIA CUDA tensors")
-    if torch.cuda.get_device_capability(keys.device)[0] < 8:
+    if _device_capability(keys.device)[0] < 8:
         raise ValueError("SWGDN requires NVIDIA compute capability 8.0 or newer")
 
 
@@ -85,6 +122,8 @@ def pseudo_query_mix(
     ``backend="triton"`` explicitly selects Triton. FlashAttention 2 runs
     FP32/FP64 payloads in BF16. Triton runs FP64 payloads in FP32. The output
     retains the original values dtype. Supports first-order gradients.
+    ``T=1`` or ``window_size=1`` returns ``values`` exactly, with zero
+    gradients on the keys and pseudo-queries.
     """
     _validate_options(window_size, backend, eps)
     _validate_tensors(normalized_keys, values, pseudo_query)
@@ -94,6 +133,12 @@ def pseudo_query_mix(
 
     if normalized_keys.shape[0] == 0 or normalized_keys.shape[1] == 0:
         return values + normalized_keys.sum(dtype=values.dtype) + pseudo_query[..., :0].sum(dtype=values.dtype)
+
+    if normalized_keys.shape[1] == 1 or window_size == 1:
+        # A single valid source makes the softmax weight exactly one: out = V.
+        # The zero-valued sum keeps K and P in the graph with zero gradients.
+        zero = (normalized_keys.sum() + pseudo_query.sum()) * 0.0
+        return values + zero.to(values.dtype)
 
     use_flash = backend == "auto" and pseudo_query.shape[-2] == 1
     try:
@@ -135,7 +180,7 @@ def pseudo_query_mix_qkv(
     FP32 on Triton. Each output matches its input's shape, dtype, and device.
     Supports first-order gradients.
     """
-    _validate_options(window_size, "triton", eps)
+    _validate_window_eps(window_size, eps)
     if window_size > 16:
         raise ValueError("fused Q/K/V requires window_size<=16")
     inputs = (q, k, v, normalized_keys, pseudo_query)
@@ -158,6 +203,15 @@ def pseudo_query_mix_qkv(
     if any(tensor.dtype not in _DTYPES for tensor in inputs):
         raise TypeError("q, k, v, normalized_keys, and pseudo_query must have FP16, BF16, FP32, or FP64 dtype")
     _require_cuda(k)
+
+    if k.shape[1] == 1 or window_size == 1:
+        # Single valid source: each branch reduces to SiLU of its own payload.
+        # Match the kernels' dtype semantics (FP32/FP64 activations run in BF16
+        # on FlashAttention 2 and FP32 on Triton) and keep zero-grad links to
+        # normalized_keys and the banks.
+        dtype = _activation_dtype(q, k, v, flash=groups == 1)
+        zero = (normalized_keys.sum() + pseudo_query.sum()) * 0.0
+        return tuple(silu(x.to(dtype).float()).to(x.dtype) + zero.to(x.dtype) for x in (q, k, v))
 
     use_flash = groups == 1
     try:
@@ -186,7 +240,8 @@ class PseudoQueryMixer(nn.Module):
     ``d_k**-0.5``. Its shape is [G,d_k] with shared heads, or [H,G,d_k]
     when the keyword-only ``num_heads=H`` is supplied. It can be reinitialized
     in place after construction. ``d_k``, ``d_v``, ``group_size``, and
-    ``window_size`` are independent, with ``d_k`` positive and even.
+    ``window_size`` are independent, with ``d_k`` positive, even, and at
+    most 256.
 
     Forward maps [B,T,H,d_k] pre-normalized keys and [B,T,H,d_v] values to mixed values
     of shape [B,T,H,d_v]. See :func:`pseudo_query_mix` for the mapping.
@@ -207,6 +262,8 @@ class PseudoQueryMixer(nn.Module):
         _positive_integer("d_k", d_k)
         if d_k % 2:
             raise ValueError("d_k must be even for full-width RoPE")
+        if d_k > 256:
+            raise ValueError("single-branch mixing requires d_k<=256")
         _positive_integer("d_v", d_v)
         _positive_integer("group_size", group_size)
         _validate_options(window_size, backend, eps)
@@ -223,6 +280,13 @@ class PseudoQueryMixer(nn.Module):
         shape = (group_size, d_k) if num_heads is None else (num_heads, group_size, d_k)
         self.pseudo_query = nn.Parameter(torch.empty(shape))
         nn.init.normal_(self.pseudo_query, mean=0.0, std=d_k ** -0.5)
+
+    def extra_repr(self) -> str:
+        return (
+            f"d_k={self.d_k}, d_v={self.d_v}, group_size={self.group_size}, "
+            f"window_size={self.window_size}, num_heads={self.num_heads}, "
+            f"backend={self.backend!r}, eps={self.eps}"
+        )
 
     def forward(self, normalized_keys: Tensor, values: Tensor) -> Tensor:
         if isinstance(values, Tensor) and values.ndim == 4 and values.shape[-1] != self.d_v:

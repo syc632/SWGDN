@@ -3,15 +3,18 @@
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
 
 from ._fla import mix_fla, normalize_and_rotate_queries
 
 
-@triton.jit
-def _score_forward(Keys, Queries, Scores, T, H, SHARED: tl.constexpr, BLOCK: tl.constexpr):
-    time = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    batch = tl.program_id(1).to(tl.int64)
-    head = tl.program_id(2)
+@triton.jit(do_not_specialize=["T", "H", "NT"])
+def _score_forward(Keys, Queries, Scores, T, H, NT, SHARED: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    tile, bh = pid % NT, pid // NT
+    time = tile * BLOCK + tl.arange(0, BLOCK)
+    batch = (bh // H).to(tl.int64)
+    head = bh % H
     query_head = 0 if SHARED else head
     group, dim = tl.arange(0, 16), tl.arange(0, 64)
     query_offset = (query_head * 16 + group[None, :]) * 256 + dim[:, None]
@@ -25,13 +28,15 @@ def _score_forward(Keys, Queries, Scores, T, H, SHARED: tl.constexpr, BLOCK: tl.
         tl.store(Scores + row[:, None] * 64 + group[None, :] * 4 + slot, score, time[:, None] < T)
 
 
-@triton.jit
-def _score_backward(Keys, Queries, DScores, DKeys, DQueries, T, H,
+@triton.jit(do_not_specialize=["T", "H", "NT"])
+def _score_backward(Keys, Queries, DScores, DKeys, DQueries, T, H, NT,
                     SHARED: tl.constexpr, NEED_KEYS: tl.constexpr, NEED_QUERIES: tl.constexpr,
                     BLOCK: tl.constexpr):
-    time = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    batch = tl.program_id(1).to(tl.int64)
-    head = tl.program_id(2)
+    pid = tl.program_id(0)
+    tile, bh = pid % NT, pid // NT
+    time = tile * BLOCK + tl.arange(0, BLOCK)
+    batch = (bh // H).to(tl.int64)
+    head = bh % H
     query_head = 0 if SHARED else head
     group, dim = tl.arange(0, 16), tl.arange(0, 64)
     query_offset = (query_head * 16 + group[:, None]) * 256 + dim[None, :]
@@ -58,8 +63,8 @@ class _WindowScores(torch.autograd.Function):
     def forward(ctx, keys, queries):
         batch, length, heads, _ = keys.shape
         scores = keys.new_empty((batch, length, heads, 16, 4))
-        grid = (triton.cdiv(length, 16), batch, heads)
-        _score_forward[grid](keys, queries, scores, length, heads, queries.shape[0] == 1, 16)
+        nt = triton.cdiv(length, 16)
+        _score_forward[(nt * batch * heads,)](keys, queries, scores, length, heads, nt, queries.shape[0] == 1, 16)
         ctx.save_for_backward(keys, queries)
         return scores
 
@@ -70,11 +75,11 @@ class _WindowScores(torch.autograd.Function):
         need_keys, need_queries = ctx.needs_input_grad
         grad_keys = torch.empty_like(keys) if need_keys else None
         grad_queries = torch.zeros_like(queries) if need_queries else None
-        grid = (triton.cdiv(length, 16), batch, heads)
+        nt = triton.cdiv(length, 16)
         with torch.cuda.device(keys.device):
-            _score_backward[grid](
+            _score_backward[(nt * batch * heads,)](
                 keys, queries, grad_scores.contiguous(), grad_keys, grad_queries,
-                length, heads, queries.shape[0] == 1, need_keys, need_queries, 16,
+                length, heads, nt, queries.shape[0] == 1, need_keys, need_queries, 16,
             )
         return grad_keys, grad_queries
 
@@ -179,7 +184,7 @@ class _TritonMix(torch.autograd.Function):
         return grad_logits, grad_values
 
 
-def mix_triton(normalized_keys, values, pseudo_query, window, eps):
+def mix_triton(normalized_keys: Tensor, values: Tensor, pseudo_query: Tensor, window: int, eps: float) -> Tensor:
     d_k, d_v, groups = normalized_keys.shape[-1], values.shape[-1], pseudo_query.shape[-2]
     if (d_k, d_v, groups, window) != (64, 64, 16, 4):
         return mix_fla(normalized_keys, values, pseudo_query, min(window, normalized_keys.shape[1]), eps)

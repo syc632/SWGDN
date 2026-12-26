@@ -2,8 +2,12 @@
 .cache/
 .pytest_cache/
 .venv*/
+.workbuddy/
 __pycache__/
 *.py[cod]
 *.egg-info/
 build/
 dist/
+website/node_modules/
+website/dist/
+website/artifacts/
